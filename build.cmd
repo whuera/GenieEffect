@@ -1,4 +1,6 @@
 @echo off
+rem Compila GenieHook.dll y GenieEffect.exe en build\. Con "build.cmd test" compila tambien el medidor de flash.
+rem Localiza Visual C++ con vswhere, asi que no hace falta abrir una consola especial.
 setlocal
 cd /d "%~dp0"
 set "VSW=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
