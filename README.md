@@ -76,10 +76,9 @@ Windows no permite cambiar su animación de minimizar. GenieEffect dibuja la suy
 ### Las piezas
 
 ```mermaid
-flowchart LR
-    subgraph app["Cada aplicación (Chrome, Explorador...)"]
-        win["Ventana real"]
-        dll["GenieHook.dll<br/>gancho WH_CBT"]
+flowchart TB
+    subgraph app["Cada aplicación"]
+        win["Ventana real"] -- "voy a cambiar" --> dll["GenieHook.dll"]
     end
 
     subgraph exe["GenieEffect.exe"]
@@ -87,27 +86,24 @@ flowchart LR
         engine["Engine<br/>crea y anima la copia"]
         bar["TaskbarLocator<br/>busca el botón de la app"]
         cloak["Cloaker<br/>oculta desde fuera"]
+        hooks ~~~ engine
+        bar --> engine
+        engine -. "respaldo" .-> cloak
     end
 
     subgraph windows["Windows"]
-        dwm["DWM<br/>superficie viva en la GPU"]
-        shell["Explorer<br/>barra de tareas y shell"]
-        ev["WinEvent<br/>avisos posteriores"]
+        dwm["DWM<br/>ventana viva en la GPU"]
+        shell["Explorer<br/>barra de tareas"]
     end
 
     hooks -- "instala" --> dll
-    win -- "va a cambiar" --> dll
-    dll -- "Pre: espera respuesta" --> engine
-    engine -- "Cmd: muéstrate" --> dll
-    ev -. "respaldo: ya cambió" .-> engine
-    engine -. "respaldo" .-> cloak
-    cloak -. "SetCloak" .-> shell
-    engine -- "miniatura compartida" --> dwm
+    dll <-- "Pre / Cmd" --> engine
+    engine -- "miniaturas" --> dwm
     bar -- "UI Automation" --> shell
-    bar -- "posición del botón" --> engine
+    cloak -.-> shell
 ```
 
-Hay dos caminos. El **principal** usa la DLL y no tiene flash. El de **respaldo** (líneas discontinuas) reacciona cuando el cambio ya empezó; lo usan los juegos y las apps de 32 bits, abiertas como administrador o que bloquean ganchos.
+Hay dos caminos. El **principal** usa la DLL y no tiene flash. El de **respaldo** (líneas discontinuas) reacciona a los avisos `WinEvent`, cuando el cambio ya empezó; lo usan los juegos y las apps de 32 bits, abiertas como administrador o que bloquean ganchos.
 
 ### Minimizar
 
@@ -147,7 +143,7 @@ sequenceDiagram
     D->>G: Pre 2
     G->>W: preparar la copia dentro del icono
     G-->>D: 1 (yo me encargo)
-    D->>W: apagar la transición nativa y ocultar la ventana (DWMWA_CLOAK)
+    D->>W: ocultar la ventana y apagar su transición
     D-->>A: adelante
     A->>W: la ventana vuelve a su sitio, pero oculta
     loop cada fotograma
@@ -189,7 +185,7 @@ Cada franja es un rectángulo que debe acabar convertido en trapecio. Con escala
 
 Para una franja de ancho $w$ y alto $h$, cuyo borde superior va de $l_0$ a $r_0$ a la altura $y_0$ y el inferior de $l_1$ a $r_1$ a la altura $y_1$:
 
-$$X = \frac{A\,x + B\,y + l_0}{G\,y + 1} \qquad Y = \frac{E\,y + y_0}{G\,y + 1}$$
+$$X = \frac{A x + B y + l_0}{G y + 1} \qquad Y = \frac{E y + y_0}{G y + 1}$$
 
 Al exigir que las cuatro esquinas coincidan sale:
 
