@@ -43,3 +43,6 @@ Mantén Mayús al minimizar o restaurar para verlo en cámara lenta.
 ## Límites
 - 2 es una API no documentada: una actualización de Windows puede romperla.
 - No anima al abrir ni cerrar apps, y solo 6 ventanas a la vez.
+
+## Licencia
+MIT. Ver [LICENSE](LICENSE).
