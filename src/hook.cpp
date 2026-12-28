@@ -12,6 +12,7 @@
 //                       siempre.
 //   Cmd    exe -> DLL   1 = muestra la ventana real, 2 = devuelve las transiciones nativas, 3 = "¿estás cargada?"
 //   Hello  DLL -> exe   Respuesta a Cmd 3.
+//   Follow DLL -> exe   La ventana se ha movido. Va directo a la barrita de botones redondos, si la ventana tiene una.
 //
 // Regla para quien la modifique: este código corre dentro de programas ajenos. Mantenlo mínimo, sin hilos, sin
 // excepciones y sin esperas largas. Un fallo aquí tumba la app del usuario, no la nuestra.
@@ -25,7 +26,7 @@
 #pragma comment(lib, "dwmapi")
 
 // Identificadores de los mensajes. Se registran por nombre para que el exe y la DLL obtengan el mismo número.
-static UINT g_pre, g_cmd, g_hello;
+static UINT g_pre, g_cmd, g_hello, g_follow;
 // Ventanas a las que les cambiamos algún atributo. Hay que recordarlas para poder dejarlas como estaban si
 // GenieEffect se cierra a mitad de una animación. Las 32 plazas sobran: solo se animan 6 ventanas a la vez.
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -37,11 +38,12 @@ static void Set(HWND h, DWORD attr, BOOL v) {
 }
 
 // Registra los mensajes la primera vez que hacen falta. No se hace en DllMain porque ahí conviene no llamar a nada
-// que no sea imprescindible. g_pre va el último: si ya tiene valor, los otros dos también.
+// que no sea imprescindible. g_pre va el último: si ya tiene valor, los demás también.
 static void Init() {
     if (g_pre) return;
     g_cmd = RegisterWindowMessageW(L"GenieEffect.Cmd");
     g_hello = RegisterWindowMessageW(L"GenieEffect.Hello");
+    g_follow = RegisterWindowMessageW(L"GenieEffect.Follow");
     g_pre = RegisterWindowMessageW(L"GenieEffect.Pre");
 }
 
@@ -114,6 +116,11 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK GenieCwpProc(int code, WPARAM 
     if (code == HC_ACTION) {
         Init();
         const CWPSTRUCT* m = (const CWPSTRUCT*)l;
+        // La ventana se ha movido, ha cambiado de tamaño o de orden: se avisa a sus botones redondos, si los tiene.
+        // No espera respuesta, así que arrastrar la ventana no se vuelve más lento.
+        if (m->message == WM_WINDOWPOSCHANGED) {
+            if (HWND bar = (HWND)GetPropW(m->hwnd, L"GenieEffect.Bar")) SendNotifyMessageW(bar, g_follow, 0, 0);
+        }
         if (m->message == g_cmd) {
             if (m->wParam == 1)
                 Set(m->hwnd, DWMWA_CLOAK, FALSE);

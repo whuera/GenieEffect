@@ -4,6 +4,8 @@ El efecto "genio" (o "aladino") de macOS para **Windows 11**: al minimizar, la v
 
 ![Cinco momentos de la animación: la ventana se dobla en forma de embudo y cae en su icono](docs/embudo.svg)
 
+También puede poner **botones redondos** de cerrar, minimizar y maximizar, con acabado de cristal, sobre los de Windows.
+
 - **Ventana viva:** no es una captura. Un vídeo sigue moviéndose mientras la ventana se deforma.
 - **Sin flash:** la app espera a que la animación esté en pantalla antes de cambiar de estado.
 - **Reversible:** si restauras a mitad de camino, la animación da la vuelta desde donde está.
@@ -36,13 +38,13 @@ build\GenieEffect.exe
 
 `GenieEffect.exe` y `GenieHook.dll` deben estar en la misma carpeta.
 
-El programa vive en un icono junto al reloj (quizá dentro de la flecha `^`). Desde ahí puedes pausarlo, cambiar la velocidad, iniciarlo con Windows o salir. Mantén **Mayús** al minimizar o restaurar para verlo a cámara lenta.
+El programa vive en un icono junto al reloj (quizá dentro de la flecha `^`). Haz clic en él, o abre otra vez el ejecutable, para ver el **panel de ajustes**: efecto genio, velocidad, botones redondos y su orden, e inicio con Windows. Los cambios se aplican al momento. Mantén **Mayús** al minimizar o restaurar para verlo a cámara lenta.
 
 **Para desinstalarlo:** desmarca *Iniciar con Windows*, elige *Salir* y borra la carpeta. También puedes eliminar la clave `HKCU\Software\GenieEffect` del registro.
 
 ## Opciones
 
-Se leen al arrancar desde `GenieEffect.ini`, junto al ejecutable. Todas son opcionales.
+Las habituales están en el panel. Todas se guardan en `GenieEffect.ini`, junto al ejecutable. Si editas el archivo a mano, reinicia el programa.
 
 ```ini
 [genie]
@@ -53,6 +55,9 @@ exclude=juego.exe,otra.exe
 | Opción | Por defecto | Qué hace |
 |---|---|---|
 | `duration_ms` | `420` | Duración de la animación, de 120 a 10000 ms |
+| `effect` | `1` | Efecto genio |
+| `round_buttons` | `0` | Botones redondos |
+| `windows_order` | `0` | Orden de los botones: `0` = cerrar, minimizar, maximizar; `1` = el de Windows |
 | `strips` | `28` | Franjas en que se corta la ventana, de 16 a 160. Más franjas dan una curva más fina, pero la animación tarda más en arrancar |
 | `exclude` | vacío | Programas sin efecto y sin DLL, separados por comas |
 | `hook` | `1` | `0` = no carga la DLL en ninguna app. Puede verse un fotograma suelto |
@@ -64,7 +69,7 @@ exclude=juego.exe,otra.exe
 
 Para evitar el flash hay que enterarse de que una ventana se va a minimizar **antes** de que ocurra, y eso solo se puede hacer desde dentro de la app. Por eso `GenieHook.dll` se carga en las aplicaciones con `SetWindowsHookEx`, la API estándar de Windows.
 
-- **Qué hace:** detecta minimizar y restaurar, y atiende tres órdenes de GenieEffect. Uno de sus ganchos ve pasar los mensajes de ventana de la app, pero ignora todos los que no son suyos. No guarda ni envía nada, y no usa la red. Son unas 140 líneas, comentarios incluidos: [`src/hook.cpp`](src/hook.cpp).
+- **Qué hace:** detecta minimizar y restaurar, y atiende tres órdenes de GenieEffect. También avisa cuando se mueve una ventana con botones redondos. Uno de sus ganchos ve pasar los mensajes de ventana de la app, pero ignora todos los que no son suyos. No guarda ni envía nada, y no usa la red. Son unas 150 líneas, comentarios incluidos: [`src/hook.cpp`](src/hook.cpp).
 - **Dónde no entra:** carpetas de Steam, Epic, Riot, Xbox, Battle.net, EA, Ubisoft, GOG, Rockstar y Roblox, los juegos que registra la Game Bar y las ventanas a pantalla completa.
 - **Qué puede escaparse:** un juego en otra carpeta, abierto en ventana. Añádelo a `exclude` **antes de abrirlo**.
 - **Si GenieEffect falla:** Windows descarga la DLL y esta vuelve a mostrar cualquier ventana que estuviera oculta.
@@ -193,14 +198,28 @@ $$D = \frac{r_0 - l_0}{r_1 - l_1} \quad A = \frac{r_0 - l_0}{w} \quad G = \frac{
 
 El borde inferior de una franja usa los mismos números que el superior de la siguiente, así que encajan sin huecos. Todo está en `Engine::Layout`.
 
+### Los botones redondos
+
+Cada ventana recibe una pequeña ventana nuestra, la *barrita*, colocada justo encima de sus botones. La app no se modifica: si GenieEffect se cierra, reaparecen los de Windows.
+
+- **Dónde van:** se pregunta a la app qué hay en cada punto de su barra de título (`WM_NCHITTEST`) y se contrasta con la medida de DWM.
+- **Cómo tapan los nativos:** se estira una columna de dos píxeles de la propia barra de título, en vivo. El color cambia solo con el tema y el foco.
+- **Cómo siguen a la ventana:** la DLL avisa en cuanto se mueve. Sin DLL se usa un `WinEvent` por hilo.
+- **Durante el genio:** la copia animada lleva los mismos botones, y la barrita se esconde hasta que termina.
+
+Van a la derecha porque a la izquierda, como en macOS, taparían pestañas y menús. Con ellos no aparece el menú de diseños al pasar por maximizar; `Win + Z` lo sigue abriendo.
+
 ## Mapa del código
 
 | Archivo | Contenido |
 |---|---|
 | [`src/hook.cpp`](src/hook.cpp) | La DLL: avisa antes del cambio y oculta o muestra la ventana desde dentro |
 | [`src/main.cpp`](src/main.cpp) | El programa. Está dividido en secciones, en el orden de la tabla siguiente |
+| [`src/buttons.h`](src/buttons.h) | Los botones redondos: localizar, dibujar, colocar y pulsar |
+| [`src/panel.h`](src/panel.h) | El panel de ajustes |
 | [`tools/test.cpp`](tools/test.cpp) | Medidor de flash: graba y analiza cada fotograma |
 | [`tools/runtest.ps1`](tools/runtest.ps1) | Compila, abre GenieEffect y lanza el medidor |
+| [`tools/runbuttons.ps1`](tools/runbuttons.ps1) | Prueba el aspecto, los clics y el arrastre de los botones redondos |
 | [`tools/testchrome.ps1`](tools/testchrome.ps1) | La misma prueba con Chrome o Edge y un perfil temporal |
 
 | En `main.cpp` | Responsabilidad |
@@ -253,7 +272,8 @@ El estilo está en `.clang-format`.
 | Cambiar la forma o el ritmo | `Engine::Layout` |
 | Excluir otra tienda de juegos | `HookManager::IsGame` |
 | Mejorar a qué icono cae | `TaskbarLocator::Target` |
-| Añadir opciones al menú | `MainProc` |
+| Cambiar el dibujo de los botones | `CaptionButtons::Shade` y `Glyph` |
+| Añadir ajustes al panel | `kControls` y `Panel::Command` |
 
 **Ideas pendientes**
 
@@ -277,6 +297,7 @@ El estilo está en `.clang-format`.
 - Solo se ha probado en un equipo: Windows 11 Pro (compilación 26300), RTX 4060 Laptop, 2880×1800 a 120 Hz y un monitor. Se probó con ventanas propias y con Chrome.
 - Anima 6 ventanas a la vez como máximo; el resto cambia sin efecto.
 - No anima al abrir ni cerrar aplicaciones.
+- Los botones redondos no salen en apps abiertas como administrador ni en las que no declaran dónde están los suyos.
 - En las apps que usan el camino de respaldo puede verse un fotograma suelto.
 
 ## Licencia

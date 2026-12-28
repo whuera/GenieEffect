@@ -108,7 +108,8 @@ using PFN_SharedThumb = HRESULT(WINAPI*)(HWND, HWND, DWORD, DWM_THUMBNAIL_PROPER
 struct Config {
     int durationMs = 420;
     int strips = 28;
-    bool enabled = true, nativeOff = true, log = false, hook = true, keep = false;
+    bool enabled = true, buttons = false, winOrder = false;  // efecto genio, botones redondos y su orden
+    bool nativeOff = true, log = false, hook = true, keep = false;
     std::set<std::wstring> exclude;
 };
 
@@ -132,6 +133,9 @@ static void LoadConfig() {
     g_cfg.durationMs = std::clamp<int>(GetPrivateProfileIntW(L"genie", L"duration_ms", 420, g_ini.c_str()), 120, 10000);
     g_cfg.strips = std::clamp<int>(GetPrivateProfileIntW(L"genie", L"strips", 28, g_ini.c_str()), 16, 160);
     g_cfg.nativeOff = GetPrivateProfileIntW(L"genie", L"native_off", 1, g_ini.c_str()) != 0;
+    g_cfg.enabled = GetPrivateProfileIntW(L"genie", L"effect", 1, g_ini.c_str()) != 0;
+    g_cfg.buttons = GetPrivateProfileIntW(L"genie", L"round_buttons", 0, g_ini.c_str()) != 0;
+    g_cfg.winOrder = GetPrivateProfileIntW(L"genie", L"windows_order", 0, g_ini.c_str()) != 0;
     g_cfg.hook = GetPrivateProfileIntW(L"genie", L"hook", 1, g_ini.c_str()) != 0;
     g_cfg.keep = GetPrivateProfileIntW(L"genie", L"keep_ready", 0, g_ini.c_str()) != 0;
     g_cfg.log = GetPrivateProfileIntW(L"genie", L"log", 0, g_ini.c_str()) != 0;
@@ -292,6 +296,7 @@ class HookManager {
         return hit;
     }
 
+public:
     // Carpetas habituales de las tiendas de juegos. Si falta alguna, este es el sitio para añadirla.
     static bool IsGame(const std::wstring& path) {
         for (auto s : {L"\\steamapps\\", L"\\epic games\\", L"\\riot games\\", L"\\xboxgames\\", L"\\battle.net\\",
@@ -300,7 +305,16 @@ class HookManager {
         return KnownToGameBar(path);
     }
 
-public:
+    // El escritorio y las barras de tareas no se minimizan, y pertenecen a Explorer: mejor no tocarlos.
+    static bool ShellWindow(HWND h) {
+        wchar_t cls[64] = L"";
+        GetClassNameW(h, cls, 64);
+        for (auto c :
+             {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"XamlExplorerHostIslandWindow"})
+            if (!lstrcmpiW(c, cls)) return true;
+        return false;
+    }
+
     // Pantalla completa: ocupa todo el monitor y no tiene barra de título.
     static bool FullScreen(HWND h) {
         RECT r;
@@ -330,12 +344,7 @@ public:
         if (!dll_ || !g_cfg.hook || !h || GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h)) return;
         DWORD pid = 0, tid = GetWindowThreadProcessId(h, &pid);
         if (!tid || pid == GetCurrentProcessId() || threads_.count(tid)) return;
-        wchar_t cls[64] = L"";
-        GetClassNameW(h, cls, 64);
-        // El escritorio y las barras de tareas no se minimizan, y pertenecen a Explorer: mejor no tocarlos.
-        for (auto c :
-             {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"XamlExplorerHostIslandWindow"})
-            if (!lstrcmpiW(c, cls)) return;
+        if (ShellWindow(h)) return;
         // No se apunta como descartada: si luego deja la pantalla completa, se volverá a evaluar.
         if (FullScreen(h)) return;
         Entry e;
@@ -626,6 +635,7 @@ struct Anim {
     SIZE src{};
     ComPtr<IDCompositionVisual2> root;
     std::vector<Strip> strips;
+    std::vector<HTHUMBNAIL> extra;  // miniaturas del parche de los botones redondos
 };
 
 // Duración de un fotograma y tiempos máximos medidos, para log=1.
@@ -638,6 +648,8 @@ static float Smooth(float t) {
     return t * t * (3 - 2 * t);
 }
 
+#include "buttons.h"
+
 // El motor: crea las copias, las deforma en cada fotograma y coordina el relevo con la ventana real.
 class Engine {
     HWND overlay_ = nullptr;
@@ -646,6 +658,7 @@ class Engine {
     ComPtr<IDCompositionDesktopDevice> dc_;
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual2> root_;
+    ComPtr<ID3D11DeviceContext> ctx_;
     PFN_SharedThumb shared_ = nullptr;
     // anims_: animaciones en curso. bounds_: última posición conocida de cada ventana, porque una minimizada ya no la
     // dice. muted_: ventanas con las transiciones nativas apagadas por nosotros.
@@ -770,6 +783,10 @@ class Engine {
             s.holder->SetEffect(s.mtx.Get());
             s.holder->AddVisual(s.clip.Get(), TRUE, nullptr);
             s.clip->AddVisual(s.thumb.Get(), TRUE, nullptr);
+            // Si la ventana lleva botones redondos, la copia también: así no cambian de aspecto al animarse.
+            const float sh = (float)a.src.cy / a.strips.size(), y = sh * (&s - a.strips.data());
+            if (auto id = g_buttons.AddToStrip(overlay_, a.hwnd, a.src, y, y + sh * 3, s.clip.Get(), s.thumb.Get()))
+                a.extra.push_back(id);
             // Cada franja va debajo de la anterior; así el solape queda tapado.
             a.root->AddVisual(s.holder.Get(), FALSE, a.strips.data() == &s ? nullptr : (&s - 1)->holder.Get());
         }
@@ -782,9 +799,9 @@ class Engine {
         wchar_t l[260];
         swprintf(
             l, 260,
-            L"%ls via=%ls preparar=%.1fms total=%.0fms fotogramas=%d peor=%.1fms reocultar=%d espera_dwm=%.0f calculo=%.0f mensajes=%.0f(%u)\r\n",
+            L"%ls via=%ls preparar=%.1fms total=%.0fms fotogramas=%d peor=%.1fms reocultar=%d espera_dwm=%.0f calculo=%.0f mensajes=%.0f(%u) botones=%d\r\n",
             a.restoring ? L"restaurar" : L"minimizar", a.inproc ? L"dll" : L"respaldo", a.setup, NowMs() - a.begun,
-            a.frames, a.worst, a.recloaks, g_maxFlush, g_maxTick, g_maxMsg, g_maxMsgId);
+            a.frames, a.worst, a.recloaks, g_maxFlush, g_maxTick, g_maxMsg, g_maxMsgId, (int)a.extra.size());
         g_maxFlush = g_maxTick = g_maxMsg = 0;
         std::string o;
         for (wchar_t* c = l; *c; ++c) o += (char)*c;
@@ -802,6 +819,8 @@ class Engine {
         if (a.root) root_->RemoveVisual(a.root.Get());
         for (auto& s : a.strips)
             if (s.id) DwmUnregisterThumbnail(s.id);
+        for (auto id : a.extra) DwmUnregisterThumbnail(id);
+        a.extra.clear();
         a.strips.clear();
     }
 
@@ -857,6 +876,10 @@ public:
         if (!overlay_ || FAILED(dc_->CreateTargetForHwnd(overlay_, TRUE, target_.GetAddressOf()))) return false;
         dc_->CreateVisual(root_.GetAddressOf());
         target_->SetRoot(root_.Get());
+        ComPtr<ID3D11DeviceContext> ctx;
+        d3d_->GetImmediateContext(ctx.GetAddressOf());
+        ctx_ = ctx;
+        if (!g_buttons.Init(hi, ctx_.Get(), dc_.Get(), shared_)) return false;
         return SUCCEEDED(dc_->Commit());
     }
 
@@ -927,6 +950,7 @@ public:
                 if (!a->inproc) return 0;
                 a->restoring = op == 2;
                 a->linger = 0;
+                if (op == 1) g_buttons.Suppress(h, true);
                 return 1;
             }
         if (!g_cfg.enabled || anims_.size() >= 6 || !g_hooks.Live(h) || Excluded(h)) return 0;
@@ -960,6 +984,7 @@ public:
             DwmFlush();
             DwmFlush();
         }
+        g_buttons.Suppress(h, true);
         a->last = a->begun = NowMs();
         a->setup = a->begun - t0;
         anims_.push_back(std::move(a));
@@ -1011,6 +1036,7 @@ public:
         dc_->Commit();
         // Se oculta después de mostrar la copia, para no dejar un hueco entre ambas.
         if (!restoring) a->cloaked = g_cloak.Set(h, true);
+        g_buttons.Suppress(h, true);
         a->last = a->begun = NowMs();
         a->setup = a->begun - t0;
         anims_.push_back(std::move(a));
@@ -1065,6 +1091,7 @@ public:
                     ++it;
                     continue;
                 }
+                if (a.linger == 1) g_buttons.Release(a.hwnd);  // la barrita también vuelve debajo de la copia
                 if (a.linger++ < 4) {
                     ++it;
                     continue;
@@ -1075,6 +1102,7 @@ public:
                 if (a.linger++ == 0 && a.cloaked) {
                     g_cloak.Set(a.hwnd, false);
                     a.cloaked = false;
+                    g_buttons.Release(a.hwnd);
                 }
                 ++it;
                 continue;
@@ -1094,6 +1122,7 @@ public:
                 }
                 if (c) g_cloak.Set(h, false);
                 Unmute(h);
+                g_buttons.Release(h);
                 if (!gone) Track(h);
             } else
                 ++it;
@@ -1130,18 +1159,34 @@ static void CALLBACK OnEvent(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DW
     case EVENT_SYSTEM_MINIMIZESTART:
         g_engine.Start(h, false);
         g_bar.Refresh(h);
+        g_buttons.Follow(h);
         break;
     case EVENT_SYSTEM_MINIMIZEEND:
         g_engine.Start(h, true);
         g_bar.Refresh(h);
+        g_buttons.Follow(h);
         break;
     case EVENT_SYSTEM_FOREGROUND:
         g_hooks.Attach(h);
         g_engine.Track(h);
         g_bar.Refresh(h);
+        g_buttons.Restack();
+        g_buttons.Refresh(h, true);
         break;
     case EVENT_SYSTEM_MOVESIZEEND:
         g_engine.Track(h);
+        break;
+    // Los siguientes solo se vigilan con los botones redondos activados (ver SetButtons).
+    case EVENT_OBJECT_DESTROY:
+        g_buttons.Gone(h);
+        break;
+    case EVENT_OBJECT_SHOW:
+    case EVENT_OBJECT_UNCLOAKED:
+        g_buttons.Refresh(h, false);
+        break;
+    case EVENT_OBJECT_HIDE:
+    case EVENT_OBJECT_CLOAKED:
+        g_buttons.Follow(h);
         break;
     }
 }
@@ -1153,19 +1198,19 @@ static BOOL CALLBACK SeedWindow(HWND h, LPARAM) {
         g_engine.Track(h);
         g_engine.MuteMinimized(h);
         g_bar.Refresh(h);
+        g_buttons.Refresh(h, false);
     }
     return TRUE;
 }
 
 // Mensajes y opciones del menú de la bandeja.
-enum { WM_TRAY = WM_APP + 1, ID_ENABLE = 1, ID_FAST, ID_NORMAL, ID_SLOW, ID_AUTORUN, ID_EXIT, TIMER_TRACK = 1 };
+enum { WM_TRAY = WM_APP + 1, ID_PANEL = 1, ID_GENIE, ID_ROUND, ID_EXIT, TIMER_TRACK = 1 };
 
-static UINT g_taskbarCreated;
+static UINT g_taskbarCreated, g_msgShow;
 static NOTIFYICONDATAW g_nid = {};
 
 // Dibuja el icono por código, con la misma curva del embudo, para no necesitar un archivo de recursos.
-static HICON MakeIcon() {
-    const int S = 32;
+static HICON MakeIcon(int S) {
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = 40;
     bi.bmiHeader.biWidth = S;
@@ -1178,9 +1223,19 @@ static HICON MakeIcon() {
     ReleaseDC(nullptr, d);
     for (int y = 0; y < S; ++y)
         for (int x = 0; x < S; ++x) {
-            float e = Smooth((y - 3) / 26.f), l = 2 + 11 * e, r = 30 - 5 * e;
-            bool in = y >= 3 && y < 30 && x >= l && x < r;
-            px[y * S + x] = in ? (y < 8 ? 0xFFFFFFFF : 0xFF3B82F6 + ((DWORD)(y * 3) << 16)) : 0;
+            int n = 0, bar = 0;
+            for (int j = 0; j < 16; ++j) {  // 16 muestras por píxel: bordes suaves
+                const float u = (x + (j % 4 + .5f) / 4) / S, v = (y + (j / 4 + .5f) / 4) / S;
+                const float e = Smooth((v - .10f) / .82f);
+                if (v < .10f || v > .94f || u < .05f + .33f * e || u > .95f - .15f * e) continue;
+                ++n;
+                bar += v < .26f;
+            }
+            const float t = (float)y / S, w = n ? (float)bar / n : 0;  // barra blanca y degradado azul a violeta
+            const auto mix = [&](float a, float b) {
+                return (DWORD)((a + (b - a) * t) * (1 - w) + 255 * w + .5f);
+            };
+            px[y * S + x] = (DWORD)(n * 255 / 16) << 24 | mix(59, 150) << 16 | mix(130, 110) << 8 | mix(246, 246);
         }
     ICONINFO ii = {TRUE, 0, 0, m, c};
     HICON i = CreateIconIndirect(&ii);
@@ -1201,15 +1256,64 @@ static void SetAutorun(bool on) {
     }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring v = L"\"" + std::wstring(exe) + L"\"";
+    std::wstring v = L"\"" + std::wstring(exe) + L"\" --tray";  // --tray: arranca sin abrir el panel
     RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, L"GenieEffect", REG_SZ, v.c_str(), (DWORD)(v.size() + 1) * 2);
 }
 
-// Cambia la velocidad y la guarda en el .ini.
+// Las versiones anteriores se registraban sin --tray y abrirían el panel en cada inicio de sesión.
+static void UpgradeAutorun() {
+    wchar_t v[1024] = L"";
+    DWORD n = sizeof v;
+    if (!RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"GenieEffect", RRF_RT_REG_SZ, nullptr, v, &n) &&
+        !wcsstr(v, L"--tray"))
+        SetAutorun(true);
+}
+
+// Cada ajuste se aplica y se guarda en el .ini al momento. Los usan el panel y el menú de la bandeja.
+static void Save(const wchar_t* key, int v) {
+    WritePrivateProfileStringW(L"genie", key, std::to_wstring(v).c_str(), g_ini.c_str());
+}
+
 static void SetSpeed(int ms) {
     g_cfg.durationMs = ms;
-    WritePrivateProfileStringW(L"genie", L"duration_ms", std::to_wstring(ms).c_str(), g_ini.c_str());
+    Save(L"duration_ms", ms);
 }
+
+static void SetGenie(bool on) {
+    g_cfg.enabled = on;
+    Save(L"effect", on);
+    if (on)
+        EnumWindows(SeedWindow, 0);
+    else
+        g_engine.UnmuteAll();
+}
+
+// Crear, mostrar, ocultar y destruir ventanas genera muchos avisos: solo se escuchan si hacen falta.
+static void SetButtons(bool on) {
+    static HWINEVENTHOOK k[2];
+    g_cfg.buttons = on;
+    Save(L"round_buttons", on);
+    const DWORD fl = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    if (on && !k[0]) {
+        k[0] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, OnEvent, 0, 0, fl);
+        k[1] = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, OnEvent, 0, 0, fl);
+        EnumWindows(SeedWindow, 0);
+    } else if (!on) {
+        for (auto& x : k) {
+            if (x) UnhookWinEvent(x);
+            x = nullptr;
+        }
+        g_buttons.Clear();
+    }
+}
+
+static void SetOrder(bool windowsOrder) {
+    g_cfg.winOrder = windowsOrder;
+    Save(L"windows_order", windowsOrder);
+    g_buttons.Restack();
+}
+
+#include "panel.h"
 
 // Procedimiento de la ventana principal, que es invisible. Recibe los mensajes de la DLL, el temporizador y el menú.
 static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1218,6 +1322,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_cloak.Reset();
         Shell_NotifyIconW(NIM_ADD, &g_nid);
         g_bar.Refresh(nullptr);
+        return 0;
+    }
+    // Se ha abierto GenieEffect otra vez: en lugar de una segunda copia, se muestra el panel.
+    if (g_msgShow && m == g_msgShow) {
+        g_panel.Show();
         return 0;
     }
     if (g_msgPre && m == g_msgPre) return g_engine.Pre((HWND)l, (int)w);
@@ -1234,26 +1343,28 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_hooks.Attach(f);
         g_engine.Track(f);
         g_engine.KeepReady(f && f != GetShellWindow() && HookManager::FullScreen(f));
+        g_buttons.Refresh(f, n % 8 == 0);
         if (n == 8 && g_cfg.log) g_hooks.Report();
         if (++n % 240 == 0) {
             g_engine.Prune();
             g_hooks.Prune();
+            g_buttons.Prune();
         }
         return 0;
     }
     case WM_TRAY:
-        if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP) {
+        if (LOWORD(l) == WM_LBUTTONUP) g_panel.Toggled();
+        if (LOWORD(l) == WM_RBUTTONUP) {
             HMENU k = CreatePopupMenu();
             auto add = [&](UINT id, const wchar_t* s, bool on) {
                 AppendMenuW(k, MF_STRING | (on ? MF_CHECKED : 0), id, s);
             };
-            add(ID_ENABLE, L"Efecto activado", g_cfg.enabled);
+            add(ID_PANEL, L"Ajustes", false);
+            SetMenuDefaultItem(k, ID_PANEL, FALSE);
             AppendMenuW(k, MF_SEPARATOR, 0, nullptr);
-            add(ID_FAST, L"R\u00E1pido (300 ms)", g_cfg.durationMs == 300);
-            add(ID_NORMAL, L"Normal (420 ms)", g_cfg.durationMs == 420);
-            add(ID_SLOW, L"Lento (800 ms)", g_cfg.durationMs == 800);
+            add(ID_GENIE, L"Efecto genio", g_cfg.enabled);
+            add(ID_ROUND, L"Botones redondos", g_cfg.buttons);
             AppendMenuW(k, MF_SEPARATOR, 0, nullptr);
-            add(ID_AUTORUN, L"Iniciar con Windows", Autorun());
             add(ID_EXIT, L"Salir", false);
             POINT p;
             GetCursorPos(&p);
@@ -1264,24 +1375,14 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COMMAND:
         switch (LOWORD(w)) {
-        case ID_ENABLE:
-            g_cfg.enabled = !g_cfg.enabled;
-            if (g_cfg.enabled)
-                EnumWindows(SeedWindow, 0);
-            else
-                g_engine.UnmuteAll();
+        case ID_PANEL:
+            g_panel.Show();
             break;
-        case ID_FAST:
-            SetSpeed(300);
+        case ID_GENIE:
+            SetGenie(!g_cfg.enabled);
             break;
-        case ID_NORMAL:
-            SetSpeed(420);
-            break;
-        case ID_SLOW:
-            SetSpeed(800);
-            break;
-        case ID_AUTORUN:
-            SetAutorun(!Autorun());
+        case ID_ROUND:
+            SetButtons(!g_cfg.buttons);
             break;
         case ID_EXIT:
             DestroyWindow(h);
@@ -1296,6 +1397,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DESTROY:
         g_engine.FinishAll();
+        g_buttons.Clear();
+        g_panel.Close();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
@@ -1304,10 +1407,20 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 // Arranque y bucle principal.
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
-    // Una sola instancia por sesión.
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
+    const bool quiet = wcsstr(args, L"--tray") != nullptr;  // así lo abre "Iniciar con Windows"
+    g_msgShow = RegisterWindowMessageW(L"GenieEffect.Show");
+    // Una sola instancia por sesión. Si ya hay una, le pedimos que enseñe el panel.
     HANDLE once = CreateMutexW(nullptr, TRUE, L"Local\\GenieEffectSingleton");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND other = FindWindowW(L"GenieEffectMain", L"GenieEffect");
+        DWORD pid = 0;
+        if (!quiet && GetWindowThreadProcessId(other, &pid)) {
+            AllowSetForegroundWindow(pid);
+            PostMessageW(other, g_msgShow, 0, 0);
+        }
+        return 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // MTA a propósito: en un STA, las llamadas al shell atenderían mensajes mientras esperan y los eventos entrarían
     // unos dentro de otros.
@@ -1322,6 +1435,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     g_msgPre = RegisterWindowMessageW(L"GenieEffect.Pre");
     g_msgCmd = RegisterWindowMessageW(L"GenieEffect.Cmd");
     g_msgHello = RegisterWindowMessageW(L"GenieEffect.Hello");
+    g_msgFollow = RegisterWindowMessageW(L"GenieEffect.Follow");
     g_hooks.Init();
     g_bar.Start();
 
@@ -1338,13 +1452,18 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = MakeIcon();
+    g_nid.hIcon = MakeIcon(GetSystemMetrics(SM_CXSMICON) * 2);
     lstrcpynW(g_nid.szTip, L"GenieEffect", 64);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
     // Permite que apps con menos privilegios que nosotros nos envíen estos dos mensajes.
     ChangeWindowMessageFilterEx(main, g_msgPre, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(main, g_msgHello, MSGFLT_ALLOW, nullptr);
-    EnumWindows(SeedWindow, 0);
+    g_panel.Init(hi, main);
+    UpgradeAutorun();
+    if (g_cfg.buttons)
+        SetButtons(true);
+    else
+        EnumWindows(SeedWindow, 0);
     SetTimer(main, TIMER_TRACK, 250, nullptr);
 
     const DWORD fl = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -1356,11 +1475,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
 
     // Bucle con dos modos: sin animaciones duerme (GetMessage) y no gasta CPU; con animaciones avanza un fotograma y
     // espera al siguiente refresco de la pantalla (DwmFlush).
+    if (!quiet) PostMessageW(main, g_msgShow, 0, 0);
     MSG msg;
     bool run = true;
     while (run) {
         if (!g_engine.Active()) {
             if (GetMessageW(&msg, nullptr, 0, 0) <= 0) break;
+            if (g_panel.Handle(&msg)) continue;  // teclado del panel
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             continue;
@@ -1370,6 +1491,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
                 run = false;
                 break;
             }
+            if (g_panel.Handle(&msg)) continue;
             double b = NowMs();
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
